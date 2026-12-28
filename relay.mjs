@@ -4,6 +4,7 @@ import http from "node:http";
 import https from "node:https";
 import { pathToFileURL } from "node:url";
 import { WebSocket, WebSocketServer } from "ws";
+import { admissions, bucket } from "./limits.mjs";
 
 export function relay(token, lan) {
 	if (!/^[a-f0-9]{64}$/.test(token)) throw new Error("Provide a 32-byte hex host secret");
@@ -20,12 +21,13 @@ export function relay(token, lan) {
 			res.writeHead(req.url === "/healthz" ? 204 : 404).end();
 		},
 	);
-	server.maxConnections = 256;
+	server.maxConnections = 128;
+	server.requestTimeout = 12000;
+	server.keepAliveTimeout = 5000;
+	server.maxRequestsPerSocket = 30;
+	server.maxHeadersCount = 40;
+	const gate = admissions(process.env.BR_PROXY_IP);
 	const expected = Buffer.from(`Bearer ${token}`);
-	let budget = 60;
-	const refill = setInterval(() => {
-		budget = Math.min(60, budget + 4);
-	}, 1000).unref();
 	const ping = setInterval(() => {
 		for (const socket of wss.clients) {
 			if (!socket.alive) {
@@ -38,29 +40,45 @@ export function relay(token, lan) {
 	}, 20000).unref();
 	server.on("close", () => {
 		clearInterval(ping);
-		clearInterval(refill);
 	});
 	server.on("upgrade", (req, socket, head) => {
 		socket.on("error", () => socket.destroy());
 		const host = req.url === "/v1/host";
 		const route = req.headers["x-br-route"];
 		const auth = Buffer.from(req.headers.authorization ?? "");
-		const reject = () => socket.end("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
+		const reject = (event = "denied") => {
+			gate.audit(event);
+			socket.end("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n", () => socket.destroy());
+		};
+		if (!gate.accept(req, socket)) return reject("limited");
 		if (
 			req.headers.origin !== undefined ||
+			req.headers["sec-websocket-protocol"] !== undefined ||
 			!/^[a-f0-9]{64}$/.test(route) ||
 			(!host && req.url !== "/v1/client")
 		)
 			return reject();
 		if (host && (auth.length !== expected.length || !timingSafeEqual(auth, expected)))
 			return reject();
-		if (!host && budget === 0) return reject();
-		if (!host) budget--;
+
 		const other = waiting.get(route);
 		if (host ? waiting.has(route) : other?.readyState !== WebSocket.OPEN) return reject();
+		if (!gate.route(route)) return reject("route_limit");
 		wss.handleUpgrade(req, socket, head, (ws) => {
+			const packets = bucket(2048, 1024);
+			const bytes = bucket(16 * 1024 * 1024, 8 * 1024 * 1024);
+			const expiry = setTimeout(() => ws.terminate(), 3600000).unref();
+			gate.audit(host ? "host_waiting" : "linked");
+			ws.once("close", () => {
+				clearTimeout(expiry);
+				gate.audit("closed");
+			});
 			ws.alive = true;
+			ws.on("ping", () => {
+				if (!packets()) ws.terminate();
+			});
 			ws.on("pong", () => {
+				if (!packets()) return ws.terminate();
 				ws.alive = true;
 			});
 			ws.on("error", () => ws.terminate());
@@ -72,6 +90,10 @@ export function relay(token, lan) {
 			});
 			ws.on("message", (data, binary) => {
 				const peer = peers.get(ws);
+				if (!packets() || !bytes(data.length)) {
+					gate.audit("traffic_limit");
+					return ws.terminate();
+				}
 				if (!binary || peer?.readyState !== WebSocket.OPEN || peer.bufferedAmount > 4 * 1024 * 1024)
 					return ws.terminate();
 				ws.pause();
