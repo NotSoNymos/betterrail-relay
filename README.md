@@ -1,6 +1,6 @@
-# BetterRail Relay · R9.1
+# BetterRail Relay · R9.2
 
-Сервер соединяет [ПК с BetterRail](https://github.com/NotSoNymos/betterrail/blob/betterrail/r9/deploy/remote/README.md) и [телефон](https://github.com/NotSoNymos/betterrail-mobile). Оба устройства открывают исходящие WSS-соединения. Внутренний TLS завершается на самих устройствах. Relay видит сетевые адреса, маршруты и объём обмена и может прервать связь.
+Сервер соединяет [ПК с BetterRail](https://github.com/NotSoNymos/betterrail/blob/main/deploy/remote/README.md) и [телефон](https://github.com/NotSoNymos/betterrail-mobile). Оба устройства открывают исходящие WSS-соединения. Внутренний TLS завершается на самих устройствах. Relay видит сетевые адреса, маршруты и объём обмена и может прервать связь.
 
 Обычный вариант — один контейнер на сервере рядом с вашим nginx-proxy. Второй вариант для Relay на ПК описан ниже. Они взаимоисключающие.
 
@@ -57,7 +57,7 @@ curl -fsS -o /dev/null -w '%{http_code}\n' https://relay.example.org/healthz
 
 ## После запуска
 
-Сохраните путь из pwd. Перейдите к [установке Remote на ПК](https://github.com/NotSoNymos/betterrail/blob/betterrail/r9/deploy/remote/README.md). Понадобятся домен и защищённый перенос host_token по SSH. Запускать BetterRail на сервере не нужно.
+Сохраните путь из pwd. Перейдите к [установке Remote на ПК](https://github.com/NotSoNymos/betterrail/blob/main/deploy/remote/README.md). Понадобятся домен и защищённый перенос host_token по SSH. Запускать BetterRail на сервере не нужно.
 
 ## Альтернатива — Relay на ПК
 
@@ -79,10 +79,50 @@ docker compose -f compose.yaml -f compose.lan.yaml up -d --build
 docker compose -f compose.edge.yaml -f compose.local.yaml up -d --build
 ```
 
-Для [хоста Remote](https://github.com/NotSoNymos/betterrail/blob/betterrail/r9/deploy/remote/README.md) используйте локальный абсолютный путь к host_token вместо копирования через SSH. Адаптер проверяет сертификат ПК через TLS 1.3. До истечения lan.crt через 365 дней обновите пару ключей и публичную копию сертификата на сервере и пересоздайте контейнеры. Внешним сертификатом управляет ваш nginx.
+Для [хоста Remote](https://github.com/NotSoNymos/betterrail/blob/main/deploy/remote/README.md) используйте локальный абсолютный путь к host_token вместо копирования через SSH. Адаптер проверяет сертификат ПК через TLS 1.3. До истечения lan.crt через 365 дней обновите пару ключей и публичную копию сертификата на сервере и пересоздайте контейнеры. Внешним сертификатом управляет ваш nginx.
 
 ## Проверка исходников
 
 При использовании Docker на сервере не требуется локальная установка Node.js. Для разработки на Node.js 22.18+ выполните `npm ci --ignore-scripts` и `npm test`. Проверки с настоящим клиентом находятся в репозитории BetterRail.
 
 Исходный код перенесён из [BetterRail R9.1](https://github.com/NotSoNymos/betterrail/tree/bcf4c2a5b0d787ddb1b831bcb6e2d7eee9097108/deploy/remote).
+
+## Защита перед публикацией
+
+На сервере нужен только ваш действующий nginx-proxy с ACME. Создайте выделенную сеть для nginx и Relay. Не подключайте к ней чужие контейнеры. На участке nginx → Relay внутри Docker передаются служебные заголовки, включая Bearer. Доступ к nginx, Docker или к серверу следует считать доступом к этому ключу. Извне оставьте только HTTPS и необходимый ACME порт.
+
+1. Добавьте содержимое nginx-http.conf один раз в контекст http вашего nginx. Удобно смонтировать файл read-only в /etc/nginx/conf.d/00-betterrail.conf.
+2. Добавьте nginx-vhost.conf в серверный блок домена Relay. Если используете nginx-proxy с vhost.d, дополните существующий файл /etc/nginx/vhost.d/relay.example.org с вашим доменом. Сохраните имеющиеся настройки, особенно ACME. Проверьте сгенерированный конфиг через nginx -T локально, затем nginx -t и nginx -s reload внутри контейнера. Убедитесь, что реальный адрес клиента корректен и proxy_set_header X-Real-IP $remote_addr перезаписывает входной заголовок.
+3. Только при фиксированном IP nginx в выделенной сети можно задать BR_PROXY_IP в .env равным этому точному IP. Иначе оставьте пустым. По умолчанию Relay считает клиентов по адресу TCP-соседа, поэтому они делят лимит прокси. Для схемы с LAN-адаптером оставьте пустым. На самом nginx действуют отдельные лимиты по адресу клиента.
+4. Проверьте подключение по мобильной сети, отзыв устройства и отказ старого приглашения. Не оставляйте debug-логи прокси. Наблюдайте за частотой 429 и событиями limited, route_limit и traffic_limit через docker compose logs. При отказах проверьте общую квоту NAT и адрес nginx.
+
+Пределы Relay — 128 TCP-соединений, 48 WebSocket на адрес, 5 новых в секунду с запасом 48, 12 в секунду суммарно с запасом 96. На маршрут допускается одна новая регистрация в секунду с запасом 10. У каждого WebSocket срок до часа, до 256 КиБ на сообщение, 8 МиБ/с с запасом 16 МиБ. Контейнер пишет только тип события и время, до трёх файлов по 2 МБ. Эти меры ограничивают расход ресурсов, но не гарантируют доступность при перегрузке канала.
+
+## Замена host_token
+
+Остановите Remote на ПК. В каталоге сервера выполните команды ниже. Они заменяют действующий ключ и прерывают соединения.
+
+```bash
+(umask 077; set -C; openssl rand -hex 32 > host_token.next) &&
+mv -f host_token.next host_token &&
+docker compose -f compose.yaml -f compose.local.yaml up -d --force-recreate
+```
+
+На ПК в терминале с функцией brremote из [инструкции хоста](https://github.com/NotSoNymos/betterrail/blob/main/deploy/remote/README.md) выполните следующие команды.
+
+```bash
+sudo -v
+ssh user@server 'cat /полный/путь/betterrail-relay/host_token' | brremote rotate /dev/stdin &&
+sudo systemctl restart betterrail-remote
+```
+
+Если Relay стоит на ПК, замените compose.local.yaml на compose.lan.yaml, а SSH-команду на чтение местного файла. Телефоны сохраняют сопряжение. При потере телефона нужен отдельный revoke на хосте. Смена служебного ключа не отзывает телефон.
+
+## Проверка образа при обновлении
+
+```bash
+docker build --pull -t betterrail-relay:check .
+trivy image --scanners vuln --severity HIGH,CRITICAL --exit-code 1 betterrail-relay:check
+```
+
+Dockerfile фиксирует digest сборщика. В runtime переносятся Node, загрузчик musl, libgcc, libstdc++ и приложение с ws. Оболочка, npm, Yarn и BusyBox остаются в сборщике. У scratch нет базы пакетов ОС. Проверяйте отдельно исходный образ, версии перенесённых библиотек и Node, обновляйте digest при выпуске исправлений. Не используйте непроверенные lock-файлы.

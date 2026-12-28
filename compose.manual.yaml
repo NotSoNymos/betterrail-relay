@@ -7,6 +7,7 @@ services:
     user: "1000:1000"
     networks: [proxy]
     environment:
+      BR_PROXY_IP: "${BR_PROXY_IP:-}"
       VIRTUAL_HOST: *domain
       VIRTUAL_PORT: "8080"
       VIRTUAL_PROTO: http

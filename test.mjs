@@ -53,3 +53,25 @@ test("routes pair exactly once and relay binary frames in both directions", {
 	client.close();
 	await closed;
 });
+
+import { EventEmitter } from "node:events";
+import { admissions, bucket } from "./limits.mjs";
+
+test("bounded buckets and proxy trust", () => {
+	const take = bucket(3, 0);
+	assert.ok(take(2));
+	assert.equal(take(2), false);
+	assert.ok(take());
+	const gate = admissions("10.0.0.2");
+	const ip = "10.0.0.3";
+	const connection = (peer, i) =>
+		gate.accept(
+			{ headers: { "x-real-ip": `192.168.1.${i}` } },
+			Object.assign(new EventEmitter(), { remoteAddress: peer }),
+		);
+	for (let i = 1; i <= 48; i++) assert.ok(connection(ip, i));
+	assert.equal(connection(ip, 49), false);
+	assert.ok(connection("10.0.0.2", 49));
+	for (let i = 0; i < 10; i++) assert.ok(gate.route("one"));
+	assert.equal(gate.route("one"), false);
+});

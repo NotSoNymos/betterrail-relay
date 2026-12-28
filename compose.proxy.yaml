@@ -2,6 +2,7 @@ services:
   relay:
     networks: [proxy]
     environment:
+      BR_PROXY_IP: "${BR_PROXY_IP:-}"
       VIRTUAL_HOST: ${RELAY_DOMAIN:?set RELAY_DOMAIN}
       VIRTUAL_PORT: "8080"
       VIRTUAL_PROTO: http

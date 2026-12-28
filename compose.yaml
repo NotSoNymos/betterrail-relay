@@ -1,6 +1,14 @@
 services:
   relay:
     build: .
+    logging:
+      driver: local
+      options:
+        max-size: "2m"
+        max-file: "3"
+    ulimits:
+      nofile: 1024
+    cpus: 1.0
     restart: unless-stopped
     user: "${RELAY_UID:-1000}:${RELAY_GID:-1000}"
     read_only: true
